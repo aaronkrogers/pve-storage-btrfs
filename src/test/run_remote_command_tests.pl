@@ -71,6 +71,13 @@ my sub mock_run_command {
 subtest 'storage migrate' => sub {
     my $volname = "100/vm-100-disk-$special_chars.raw";
     my $migration_snapshot = 0;
+    my $transfer_format = 'raw+size';
+    my $replication_snapshot_info = {
+        '__replicate_101-0_1000__' => { subvolume_id => 10 },
+        '__replicate_101-1_1200__' => { subvolume_id => 20 },
+        '__replicate_101-0_1400__' => { subvolume_id => 30 },
+    };
+    my $snapshot_info = $replication_snapshot_info;
     my @commands;
 
     my $mock = mock_run_command(
@@ -87,7 +94,8 @@ subtest 'storage migrate' => sub {
         storage_migrate_snapshot => sub { return $migration_snapshot; },
         volume_snapshot => sub { },
         volume_snapshot_delete => sub { },
-        volume_transfer_formats => sub { return ('raw+size'); },
+        volume_snapshot_info => sub { return $snapshot_info; },
+        volume_transfer_formats => sub { return ($transfer_format); },
     );
 
     my $cfg = {
@@ -118,6 +126,149 @@ subtest 'storage migrate' => sub {
                 snapshot => '__replicate_new__',
                 base => '__replicate_old__',
                 'allow-rename' => 1,
+            },
+        },
+        {
+            name => 'BTRFS replication imports reconcile against source inventory',
+            ssh_info => $ssh_info,
+            storage_type => 'btrfs',
+            format => 'btrfs',
+            opts => {
+                with_snapshots => 1,
+                snapshot => '__replicate_101-0_1400__',
+                base_snapshot => '__replicate_101-0_1000__',
+            },
+            export => {
+                'with-snapshots' => 1,
+                snapshot => '__replicate_101-0_1400__',
+                base => '__replicate_101-0_1000__',
+            },
+            import => {
+                'with-snapshots' => 1,
+                snapshot => '__replicate_101-0_1400__',
+                base => '__replicate_101-0_1000__',
+                'source-snapshots' =>
+                    '__replicate_101-0_1000__,__replicate_101-0_1400__,__replicate_101-1_1200__',
+                'allow-rename' => 0,
+            },
+        },
+        {
+            name => 'BTRFS replication sends one snapshot with a selected inventory',
+            ssh_info => $ssh_info,
+            storage_type => 'btrfs',
+            format => 'btrfs',
+            opts => {
+                snapshot => '__replicate_101-0_1400__',
+                base_snapshot => '__replicate_101-0_1000__',
+                source_snapshots => [
+                    '__replicate_101-0_1000__',
+                    '__replicate_101-0_1400__',
+                    '__replicate_101-1_1200__',
+                ],
+            },
+            export => {
+                'with-snapshots' => 0,
+                snapshot => '__replicate_101-0_1400__',
+                base => '__replicate_101-0_1000__',
+            },
+            import => {
+                'with-snapshots' => 0,
+                snapshot => '__replicate_101-0_1400__',
+                base => '__replicate_101-0_1000__',
+                'source-snapshots' =>
+                    '__replicate_101-0_1000__,__replicate_101-0_1400__,__replicate_101-1_1200__',
+                'allow-rename' => 0,
+            },
+        },
+        {
+            name => 'BTRFS migration sends each snapshot incrementally from the prior one',
+            ssh_info => $ssh_info,
+            migration_snapshot => 1,
+            storage_type => 'btrfs',
+            format => 'btrfs',
+            opts => {},
+            transfers => [
+                {
+                    snapshot => '__replicate_101-0_1000__',
+                    export => {
+                        'with-snapshots' => 0,
+                        snapshot => '__replicate_101-0_1000__',
+                    },
+                    import => {
+                        'with-snapshots' => 0,
+                        snapshot => '__replicate_101-0_1000__',
+                        'source-snapshots' =>
+                            '__replicate_101-0_1000__,__replicate_101-0_1400__,__replicate_101-1_1200__',
+                        'allow-rename' => 0,
+                    },
+                },
+                {
+                    snapshot => '__replicate_101-1_1200__',
+                    base => '__replicate_101-0_1000__',
+                    export => {
+                        'with-snapshots' => 0,
+                        snapshot => '__replicate_101-1_1200__',
+                        base => '__replicate_101-0_1000__',
+                    },
+                    import => {
+                        'with-snapshots' => 0,
+                        snapshot => '__replicate_101-1_1200__',
+                        base => '__replicate_101-0_1000__',
+                        'source-snapshots' =>
+                            '__replicate_101-0_1000__,__replicate_101-0_1400__,__replicate_101-1_1200__',
+                        'allow-rename' => 0,
+                    },
+                },
+                {
+                    snapshot => '__replicate_101-0_1400__',
+                    base => '__replicate_101-1_1200__',
+                    export => {
+                        'with-snapshots' => 0,
+                        snapshot => '__replicate_101-0_1400__',
+                        base => '__replicate_101-1_1200__',
+                    },
+                    import => {
+                        'with-snapshots' => 0,
+                        snapshot => '__replicate_101-0_1400__',
+                        base => '__replicate_101-1_1200__',
+                        'source-snapshots' =>
+                            '__replicate_101-0_1000__,__replicate_101-0_1400__,__replicate_101-1_1200__',
+                        'allow-rename' => 0,
+                    },
+                },
+                {
+                    snapshot => '__migration__',
+                    base => '__replicate_101-0_1400__',
+                    export => {
+                        'with-snapshots' => 0,
+                        snapshot => '__migration__',
+                        base => '__replicate_101-0_1400__',
+                    },
+                    import => {
+                        'with-snapshots' => 0,
+                        snapshot => '__migration__',
+                        base => '__replicate_101-0_1400__',
+                        'delete-snapshot' => '__migration__',
+                        'source-snapshots' =>
+                            '__migration__,__replicate_101-0_1000__,__replicate_101-0_1400__,__replicate_101-1_1200__',
+                        'allow-rename' => 0,
+                    },
+                },
+            ],
+        },
+        {
+            name => 'BTRFS migration uses send/receive without replication or snapshot migration',
+            ssh_info => $ssh_info,
+            storage_type => 'btrfs',
+            format => 'btrfs',
+            source_snapshot_info => {},
+            opts => {},
+            export => { 'with-snapshots' => 0, snapshot => '__migration__' },
+            import => {
+                'with-snapshots' => 0,
+                snapshot => '__migration__',
+                'delete-snapshot' => '__migration__',
+                'allow-rename' => 0,
             },
         },
         {
@@ -152,11 +303,59 @@ subtest 'storage migrate' => sub {
         my $name = $test->{name};
         @commands = ();
         $migration_snapshot = $test->{migration_snapshot} // 0;
+        $transfer_format = $test->{format} // 'raw+size';
+        $snapshot_info = $test->{source_snapshot_info} // $replication_snapshot_info;
+        $cfg->{ids}->{sa}->{type} = $test->{storage_type} // 'dir';
+        $cfg->{ids}->{sb}->{type} = $test->{storage_type} // 'dir';
 
         my $new_volid = PVE::Storage::storage_migrate(
             $cfg, "sa:$volname", $test->{ssh_info}, 'sb', $test->{opts}, sub { },
         );
         is($new_volid, 'sb:100/vm-100-disk-1.raw', "$name: volume ID from the import output");
+
+        if (my $transfers = $test->{transfers}) {
+            is(scalar(@commands), scalar(@$transfers), "$name: one transfer per snapshot");
+            for my $index (0 .. $#$transfers) {
+                my $transfer = $transfers->[$index];
+                my $export = $commands[$index]->[0];
+                my $recv = $commands[$index]->[-1];
+                my $target_volname =
+                    $index ? '100/vm-100-disk-1.raw' : $volname;
+                my (undef, undef, @export_args) = @$export;
+                my ($terminator) = grep { $export_args[$_] eq '--' } 0 .. $#export_args;
+                is($export_args[$terminator], '--', "$name transfer $index: export arguments separated");
+                is_deeply(
+                    parse_pvesm_args('export', @export_args),
+                    {
+                        volume => "sa:$volname",
+                        format => $transfer_format,
+                        filename => '-',
+                        $transfer->{export}->%*,
+                    },
+                    "$name transfer $index: export parameters",
+                );
+
+                my $argv = remote_argv($recv);
+                my (undef, undef, @import_args) = @$argv;
+                my ($import_terminator) = grep { $import_args[$_] eq '--' } 0 .. $#import_args;
+                is(
+                    $import_args[$import_terminator],
+                    '--',
+                    "$name transfer $index: import arguments separated",
+                );
+                is_deeply(
+                    parse_pvesm_args('import', @import_args),
+                    {
+                        volume => "sb:$target_volname",
+                        format => $transfer_format,
+                        filename => '-',
+                        $transfer->{import}->%*,
+                    },
+                    "$name transfer $index: import parameters",
+                );
+            }
+            next;
+        }
 
         # the insecure migration only starts sending after it got told where to connect to
         my $is_pipeline = ref($commands[0]->[0]) eq 'ARRAY';
@@ -170,7 +369,7 @@ subtest 'storage migrate' => sub {
                 parse_pvesm_args('export', @args),
                 {
                     volume => "sa:$volname",
-                    format => 'raw+size',
+                    format => $transfer_format,
                     filename => '-',
                     $test->{export}->%*,
                 },
@@ -186,7 +385,7 @@ subtest 'storage migrate' => sub {
             parse_pvesm_args('import', @args),
             {
                 volume => "sb:$volname",
-                format => 'raw+size',
+                format => $transfer_format,
                 filename => $test->{filename} // '-',
                 $test->{import}->%*,
             },

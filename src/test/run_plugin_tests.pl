@@ -11,6 +11,7 @@ use TAP::Harness;
 my $harness = TAP::Harness->new({ verbosity => -1 });
 my $res = $harness->runtests(
     "archive_info_test.pm",
+    "btrfs_replication_test.pm",
     "parse_volname_test.pm",
     "volname_for_format_test.pm",
     "list_volumes_test.pm",

@@ -400,6 +400,12 @@ __PACKAGE__->register_method({
                 optional => 1,
                 default => 0,
             },
+            'source-snapshots' => {
+                description => "Source snapshot inventory for destination reconciliation",
+                type => 'string',
+                format => 'string-list',
+                optional => 1,
+            },
             'delete-snapshot' => {
                 description => "A snapshot to delete on success",
                 type => 'string',
@@ -495,6 +501,10 @@ __PACKAGE__->register_method({
         my $cfg = PVE::Storage::config();
         my $volume = $param->{volume};
         my $delete = $param->{'delete-snapshot'};
+        my $source_snapshots =
+            defined($param->{'source-snapshots'})
+            ? [PVE::Tools::split_list($param->{'source-snapshots'})]
+            : undef;
         my $imported_volid = PVE::Storage::volume_import(
             $cfg,
             $infh,
@@ -504,6 +514,7 @@ __PACKAGE__->register_method({
             $param->{base},
             $param->{'with-snapshots'},
             $param->{'allow-rename'},
+            $source_snapshots,
         );
         PVE::Storage::volume_snapshot_delete($cfg, $imported_volid, $delete)
             if defined($delete);

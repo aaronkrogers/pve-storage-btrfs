@@ -10,6 +10,7 @@ use File::Basename qw(basename dirname);
 use File::Path qw(mkpath);
 use IO::Dir;
 use POSIX qw(EEXIST);
+use Time::Local qw(timegm);
 
 use PVE::Tools qw(run_command dir_glob_foreach);
 
@@ -616,6 +617,14 @@ sub volume_snapshot_delete {
     return undef;
 }
 
+sub storage_can_replicate {
+    my ($class, $scfg, $storeid, $format) = @_;
+
+    return 1 if $format eq 'raw' || $format eq 'subvol';
+
+    return 0;
+}
+
 sub volume_has_feature {
     my ($class, $scfg, $feature, $storeid, $volname, $snapname, $running) = @_;
 
@@ -641,6 +650,10 @@ sub volume_has_feature {
             base => { qcow2 => 1, raw => 1, vmdk => 1 },
             current => { qcow2 => 1, raw => 1, vmdk => 1 },
         },
+        replicate => {
+            base => { raw => 1, subvol => 1 },
+            current => { raw => 1, subvol => 1 },
+        },
         rename => {
             current => { qcow2 => 1, raw => 1, vmdk => 1 },
         },
@@ -659,6 +672,69 @@ sub volume_has_feature {
     return 1 if defined($features->{$feature}->{$key}->{$format});
 
     return undef;
+}
+
+my sub btrfs_subvolume_info($) {
+    my ($path) = @_;
+
+    my $output = '';
+    {
+        local $ENV{LC_ALL} = 'C';
+        run_command(
+            ['btrfs', 'subvolume', 'show', '--', $path],
+            outfunc => sub { $output .= $_[0] . "\n" },
+        );
+    }
+
+    my ($uuid) = $output =~ /^[ \t]*UUID:\s*(\S+)\s*$/m;
+    my ($received_uuid) = $output =~ /^[ \t]*Received UUID:\s*(\S+)\s*$/m;
+    my ($subvolume_id) = $output =~ /^[ \t]*Subvolume ID:\s*(\d+)\s*$/m;
+    my ($date, $time, $tz_sign, $tz_hours, $tz_minutes) =
+        $output =~ /^[ \t]*Creation time:\s*(\S+)\s+(\S+)\s+([+-])(\d{2}):?(\d{2})\s*$/m;
+
+    die "failed to parse btrfs subvolume info for '$path'\n"
+        if !defined($uuid) || !defined($received_uuid) || !defined($subvolume_id)
+        || !defined($date) || !defined($time)
+        || !defined($tz_sign) || !defined($tz_hours) || !defined($tz_minutes);
+
+    my ($year, $month, $day) = $date =~ /^(\d{4})-(\d{2})-(\d{2})$/;
+    my ($hour, $minute, $second) = $time =~ /^(\d{2}):(\d{2}):(\d{2})$/;
+    die "failed to parse btrfs subvolume creation time for '$path'\n"
+        if !defined($year) || !defined($month) || !defined($day)
+        || !defined($hour) || !defined($minute) || !defined($second);
+
+    my $timestamp = timegm($second, $minute, $hour, $day, $month - 1, $year);
+    my $timezone_offset = ($tz_hours * 60 + $tz_minutes) * 60;
+    $timestamp -= ($tz_sign eq '+' ? $timezone_offset : -$timezone_offset);
+
+    return {
+        id => $received_uuid eq '-' ? $uuid : $received_uuid,
+        subvolume_id => $subvolume_id,
+        timestamp => $timestamp,
+    };
+}
+
+sub volume_snapshot_info {
+    my ($class, $scfg, $storeid, $volname) = @_;
+
+    my $format = ($class->parse_volname($volname))[6];
+    return PVE::Storage::Plugin::volume_snapshot_info(@_)
+        if $format ne 'raw' && $format ne 'subvol';
+
+    my $path = $class->filesystem_path($scfg, $volname);
+    $path = raw_file_to_subvol($path) if $format eq 'raw';
+    return {} if !-e $path;
+
+    my $info = {};
+    foreach_snapshot_of_subvol(
+        $path,
+        sub {
+            my ($snap_name) = @_;
+            $info->{$snap_name} = btrfs_subvolume_info("$path\@$snap_name");
+        },
+    );
+
+    return $info;
 }
 
 sub list_images {
@@ -735,11 +811,6 @@ sub volume_export_formats {
     # `btrfs send` only works on snapshots:
     return @result if !defined $snapshot;
 
-    # Incremental stream with snapshots is only supported if the snapshots are listed (new api):
-    return @result if defined($base_snapshot) && $with_snapshots && ref($with_snapshots) ne 'ARRAY';
-
-    # Otherwise we do also support `with_snapshots`.
-
     # Finally, `btrfs send` only works on formats where we actually use btrfs subvolumes:
     my $format = ($class->parse_volname($volname))[6];
     return @result if $format ne 'raw' && $format ne 'subvol';
@@ -776,9 +847,6 @@ sub volume_export {
     die "format 'btrfs' only works on snapshots\n"
         if !defined $snapshot;
 
-    die "'btrfs' format in incremental mode requires snapshots to be listed explicitly\n"
-        if defined($base_snapshot) && $with_snapshots && ref($with_snapshots) ne 'ARRAY';
-
     my $volume_format = ($class->parse_volname($volname))[6];
 
     die "btrfs-sending volumes of type $volume_format ('$volname') is not supported\n"
@@ -790,8 +858,9 @@ sub volume_export {
         $path = raw_file_to_subvol($path);
     }
 
-    my $cmd = ['btrfs', '-q', 'send', '-e'];
-    if ($base_snapshot) {
+    # Protocol v2 punches incremental holes instead of writing zero-filled ranges.
+    my $cmd = ['btrfs', '-q', 'send', '-e', '--proto', '2'];
+    if (defined($base_snapshot)) {
         my $base = $class->path($scfg, $volname, $storeid, $base_snapshot);
         if ($volume_format eq 'raw') {
             $base = raw_file_to_subvol($base);
@@ -801,17 +870,29 @@ sub volume_export {
     push @$cmd, '--';
     if (ref($with_snapshots) eq 'ARRAY') {
         push @$cmd, (map { "$path\@$_" } ($with_snapshots // [])->@*);
-        push @$cmd, $path if !defined($base_snapshot);
-    } else {
-        foreach_snapshot_of_subvol(
-            $path,
-            sub {
-                my ($snap_name) = @_;
-                # NOTE: if there is a $snapshot specified via the arguments, it is added last below.
-                push @$cmd, "$path\@$snap_name"
-                    if !(defined($snapshot) && $snap_name eq $snapshot);
-            },
-        );
+    } elsif ($with_snapshots) {
+        my $snapshots = $class->volume_snapshot_info($scfg, $storeid, $volname);
+        my $base_subvolume_id;
+        if (defined($base_snapshot)) {
+            my $base_info = $snapshots->{$base_snapshot};
+            die "base snapshot '$base_snapshot' not found for '$volname'\n" if !$base_info;
+            die "base snapshot '$base_snapshot' has no subvolume ID\n"
+                if !defined($base_info->{subvolume_id});
+            $base_subvolume_id = $base_info->{subvolume_id};
+        }
+
+        # Subvolume IDs retain creation order even when snapshot timestamps share a second.
+        for my $snap_name (
+            sort {
+                $snapshots->{$a}->{subvolume_id} <=> $snapshots->{$b}->{subvolume_id}
+                    || $a cmp $b
+            } keys $snapshots->%*
+        ) {
+            next if defined($snapshot) && $snap_name eq $snapshot;
+            next if defined($base_subvolume_id)
+                && $snapshots->{$snap_name}->{subvolume_id} <= $base_subvolume_id;
+            push @$cmd, "$path\@$snap_name";
+        }
     }
     $path .= "\@$snapshot" if defined($snapshot);
     push @$cmd, $path;
@@ -832,6 +913,7 @@ sub volume_import {
         $base_snapshot,
         $with_snapshots,
         $allow_rename,
+        $source_snapshots,
     ) = @_;
 
     if ($format ne 'btrfs') {
@@ -847,6 +929,16 @@ sub volume_import {
     die "btrfs-receiving volumes of type $volume_format ('$volname') is not supported\n"
         if $volume_format ne 'raw' && $volume_format ne 'subvol';
 
+    my $source_snapshot_set;
+    if (defined($source_snapshots)) {
+        die "invalid source snapshot inventory\n" if ref($source_snapshots) ne 'ARRAY';
+        $source_snapshot_set = { map { $_ => 1 } @$source_snapshots };
+        die "source snapshot inventory does not contain current snapshot '$snapshot'\n"
+            if !$source_snapshot_set->{$snapshot};
+        die "source snapshot inventory does not contain base snapshot '$base_snapshot'\n"
+            if defined($base_snapshot) && !$source_snapshot_set->{$base_snapshot};
+    }
+
     if (defined($base_snapshot)) {
         my $path = $class->path($scfg, $volname, $storeid, $base_snapshot);
         $path = raw_file_to_subvol($path) if $volume_format eq 'raw';
@@ -861,14 +953,41 @@ sub volume_import {
 
     if (!defined($base_snapshot) && -e $destination) {
         die "volume $volname already exists\n" if !$allow_rename;
-        $volname = $class->find_free_diskname($storeid, $scfg, $vmid, $volume_format, 1);
+        my $newname = $class->find_free_diskname($storeid, $scfg, $vmid, $volume_format, 1);
+        $volname = "$vmid/$newname";
+        $destination = $class->filesystem_path($scfg, $volname);
+        $destination = raw_file_to_subvol($destination) if $volume_format eq 'raw';
     }
 
     my $imagedir = $class->get_subdir($scfg, $vtype);
     $imagedir .= "/$vmid" if PVE::Storage::Common::is_guest_vtype($vtype);
+    mkdir($imagedir); # FIXME: if $scfg->{mkdir};
+
+    my $diskname = basename($destination);
+    my $read_snapshot_entries = sub {
+        my $entries = {};
+        my $dir = IO::Dir->new($imagedir)
+            or die "failed to open image directory '$imagedir' - $!\n";
+        while (defined(my $entry = $dir->read)) {
+            next if $entry eq '.' || $entry eq '..';
+            next if $entry !~ /^$BTRFS_SNAPSHOT_REGEX$/;
+            my ($cur_diskname, $cur_snapshot) = ($1, $2);
+            $entries->{$entry} = {
+                diskname => $cur_diskname,
+                snapshot => $cur_snapshot,
+            };
+        }
+        $dir->close;
+        return $entries;
+    };
+    my $existing_snapshots = $read_snapshot_entries->();
+    die "full receive for '$volname' found existing snapshots; remove the stale target "
+        . "snapshots before retrying\n"
+        if !defined($base_snapshot)
+        && grep { $existing_snapshots->{$_}->{diskname} eq $diskname }
+        keys $existing_snapshots->%*;
 
     my $tmppath = "$imagedir/recv.$vmid.tmp";
-    mkdir($imagedir); # FIXME: if $scfg->{mkdir};
     if (!mkdir($tmppath)) {
         die "temp receive directory already exists at '$tmppath', incomplete concurrent import?\n"
             if $! == EEXIST;
@@ -878,83 +997,59 @@ sub volume_import {
     my $dh = IO::Dir->new($tmppath)
         or die "failed to open temporary receive directory '$tmppath' - $!\n";
     eval {
+        # Receive at the final parent so read-only received snapshots do not need to be moved.
         run_command(
-            ['btrfs', '-q', 'receive', '-e', '--', $tmppath],
+            ['btrfs', '-q', 'receive', '-e', '--', $imagedir],
             input => '<&' . fileno($fh),
         );
 
-        # Analyze the received subvolumes;
-        my ($diskname, $found_snapshot, @snapshots);
-        $dh->rewind;
-        while (defined(my $entry = $dh->read)) {
-            next if $entry eq '.' || $entry eq '..';
-            next if $entry !~ /^$BTRFS_SNAPSHOT_REGEX$/;
-            my ($cur_diskname, $cur_snapshot) = ($1, $2);
-
-            die "send stream included a non-snapshot subvolume\n"
-                if !defined($cur_snapshot);
-
-            if (!defined($diskname)) {
-                $diskname = $cur_diskname;
+        my $received_entries = $read_snapshot_entries->();
+        my @new_entries = grep { !$existing_snapshots->{$_} } keys $received_entries->%*;
+        my $stream_diskname;
+        for my $entry (@new_entries) {
+            my $received_diskname = $received_entries->{$entry}->{diskname};
+            if (defined($stream_diskname)) {
+                die "multiple disks contained in stream ('$stream_diskname' vs '$received_diskname')\n"
+                    if $stream_diskname ne $received_diskname;
             } else {
-                die "multiple disks contained in stream ('$diskname' vs '$cur_diskname')\n"
-                    if $diskname ne $cur_diskname;
-            }
-
-            if ($cur_snapshot eq $snapshot) {
-                $found_snapshot = 1;
-            } else {
-                push @snapshots, $cur_snapshot;
+                $stream_diskname = $received_diskname;
             }
         }
-
+        die "received disk name '$stream_diskname' does not match target '$diskname'\n"
+            if defined($stream_diskname) && $stream_diskname ne $diskname;
         die "send stream did not contain the expected current snapshot '$snapshot'\n"
-            if !$found_snapshot;
-
-        # Rotate the disk into place, first the current state:
-        # Note that read-only subvolumes cannot be moved into different directories, but for the
-        # "current" state we also want a writable copy, so start with that:
-        $class->btrfs_cmd(
-            ['property', 'set', '-f', "$tmppath/$diskname\@$snapshot", 'ro', 'false']);
-        PVE::Tools::renameat2(
-            -1,
-            "$tmppath/$diskname\@$snapshot",
-            -1,
-            $destination,
-            &PVE::Tools::RENAME_NOREPLACE,
-            )
-            or die "failed to move received snapshot '$tmppath/$diskname\@$snapshot'"
-            . " into place at '$destination' - $!\n";
-
-        # Now recreate the actual snapshot:
+            if !grep {
+                $received_entries->{$_}->{diskname} eq $diskname
+                    && $received_entries->{$_}->{snapshot} eq $snapshot
+            } @new_entries;
+        my $new_current = "$tmppath/current";
         $class->btrfs_cmd([
-            'subvolume', 'snapshot', '-r', '--', $destination, "$destination\@$snapshot",
+            'subvolume', 'snapshot', '--', "$destination\@$snapshot", $new_current,
         ]);
-
-        # Now go through the remaining snapshots (if any)
-        foreach my $snap (@snapshots) {
-            $class->btrfs_cmd(
-                ['property', 'set', '-f', "$tmppath/$diskname\@$snap", 'ro', 'false']);
+        if (defined($base_snapshot)) {
             PVE::Tools::renameat2(
                 -1,
-                "$tmppath/$diskname\@$snap",
+                $new_current,
                 -1,
-                "$destination\@$snap",
+                $destination,
+                &PVE::Tools::RENAME_EXCHANGE,
+            ) or die "failed to rotate received volume '$new_current' into place at '$destination'"
+                . " - $!\n";
+        } else {
+            PVE::Tools::renameat2(
+                -1,
+                $new_current,
+                -1,
+                $destination,
                 &PVE::Tools::RENAME_NOREPLACE,
-                )
-                or die "failed to move received snapshot '$tmppath/$diskname\@$snap'"
-                . " into place at '$destination\@$snap' - $!\n";
-            eval {
-                $class->btrfs_cmd(['property', 'set', "$destination\@$snap", 'ro', 'true']);
-            };
-            warn "failed to make $destination\@$snap read-only - $!\n" if $@;
+            ) or die "failed to move received volume '$new_current' into place at '$destination'"
+                . " - $!\n";
         }
     };
     my $err = $@;
 
     eval {
-        # Cleanup all the received snapshots we did not move into place, so we can remove the temp
-        # directory.
+        # The temporary directory may contain the previous current volume after an exchange.
         if ($dh) {
             $dh->rewind;
             while (defined(my $entry = $dh->read)) {
@@ -971,9 +1066,36 @@ sub volume_import {
     };
     warn $@ if $@;
     if ($err) {
+        my $received_entries = eval { $read_snapshot_entries->() };
+        if (my $cleanup_err = $@) {
+            warn $cleanup_err;
+        } elsif ($received_entries) {
+            for my $entry (keys $received_entries->%*) {
+                next if $existing_snapshots->{$entry};
+                eval {
+                    $class->btrfs_cmd(['subvolume', 'delete', '--', "$imagedir/$entry"]);
+                };
+                warn $@ if $@;
+            }
+        }
         # clean up if the directory ended up being empty after an error
         rmdir($tmppath);
         die $err;
+    }
+
+    if (defined($source_snapshot_set)) {
+        my $entries = $read_snapshot_entries->();
+        for my $entry (keys $entries->%*) {
+            my $info = $entries->{$entry};
+            next if $info->{diskname} ne $diskname;
+            next if $source_snapshot_set->{ $info->{snapshot} };
+
+            eval {
+                $class->btrfs_cmd(['subvolume', 'delete', '--', "$imagedir/$entry"]);
+            };
+            warn "failed to delete target-only snapshot '$info->{snapshot}' on '$volname' - $@\n"
+                if $@;
+        }
     }
 
     return "$storeid:$volname";

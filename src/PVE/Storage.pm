@@ -936,6 +936,32 @@ sub storage_migrate_snapshot {
     return $scfg->{type} eq 'zfspool' || ($scfg->{type} eq 'btrfs' && $existing_snapshots);
 }
 
+sub btrfs_migration_snapshot_plan {
+    my ($snapshot_info) = @_;
+
+    for my $snapshot (keys $snapshot_info->%*) {
+        die "BTRFS snapshot '$snapshot' has no subvolume ID\n"
+            if !defined($snapshot_info->{$snapshot}->{subvolume_id});
+    }
+
+    return [] if !keys $snapshot_info->%*;
+
+    my @snapshots = sort {
+        $snapshot_info->{$a}->{subvolume_id} <=> $snapshot_info->{$b}->{subvolume_id}
+            || $a cmp $b
+    } keys $snapshot_info->%*;
+    push @snapshots, '__migration__';
+
+    my $base_snapshot;
+    my @plan;
+    for my $snapshot (@snapshots) {
+        push @plan, { snapshot => $snapshot, base_snapshot => $base_snapshot };
+        $base_snapshot = $snapshot;
+    }
+
+    return \@plan;
+}
+
 my $volume_import_prepare = sub {
     my ($volid, $format, $path, $opts) = @_;
 
@@ -951,6 +977,9 @@ my $volume_import_prepare = sub {
     }
     if ($migration_snapshot) {
         push @$recv, '-delete-snapshot', $snapshot;
+    }
+    if (defined($opts->{source_snapshots})) {
+        push @$recv, '-source-snapshots', join(',', $opts->{source_snapshots}->@*);
     }
     push @$recv, '-allow-rename', $allow_rename;
 
@@ -1027,9 +1056,87 @@ sub storage_migrate {
 
     my $target_volid = "${target_storeid}:${target_volname}";
 
+    my $source_snapshot_info;
+    if ($scfg->{type} eq 'btrfs' && $tcfg->{type} eq 'btrfs') {
+        $source_snapshot_info = volume_snapshot_info($cfg, $volid);
+        if (
+            !defined($opts->{snapshot})
+            && !$opts->{with_snapshots}
+            && grep { /^__replicate_/ } keys $source_snapshot_info->%*
+        ) {
+            # Replication snapshots must move with the VM so jobs can resume from the new node.
+            $opts->{with_snapshots} = 1;
+        }
+    }
+
+    if (
+        !defined($opts->{snapshot})
+        && !defined($opts->{base_snapshot})
+        && $opts->{with_snapshots}
+        && $scfg->{type} eq 'btrfs'
+        && $tcfg->{type} eq 'btrfs'
+    ) {
+        my $format = (parse_volname($cfg, $volid))[6];
+        if ($format eq 'raw' || $format eq 'subvol') {
+            my $snapshot_plan = btrfs_migration_snapshot_plan($source_snapshot_info);
+            if (@$snapshot_plan) {
+                my $source_snapshots = [sort keys $source_snapshot_info->%*];
+                my $new_volid;
+                my $err;
+                eval {
+                    for my $transfer (@$snapshot_plan) {
+                        my $snapshot = $transfer->{snapshot};
+                        my $base_snapshot = $transfer->{base_snapshot};
+                        $logfunc->(
+                            "BTRFS migration snapshot sync '$volid' ("
+                                . (defined($base_snapshot) ? "$base_snapshot => " : 'full => ')
+                                . "$snapshot)",
+                        ) if $logfunc;
+
+                        my $transfer_opts = {
+                            %$opts,
+                            target_volname => $target_volname,
+                            snapshot => $snapshot,
+                            base_snapshot => $base_snapshot,
+                            migration_snapshot => $snapshot eq '__migration__' ? 1 : 0,
+                            with_snapshots => 0,
+                            source_snapshots => $source_snapshots,
+                        };
+                        $new_volid = storage_migrate(
+                            $cfg, $volid, $target_sshinfo, $target_storeid, $transfer_opts, $logfunc,
+                        );
+                        (undef, $target_volname) = parse_volume_id($new_volid);
+                    }
+                };
+                $err = $@;
+                if ($err && $new_volid) {
+                    eval {
+                        if ($target_sshinfo) {
+                            my $ssh = PVE::SSHInfo::ssh_info_to_command($target_sshinfo);
+                            run_command(build_ssh_command($ssh, ['pvesm', 'free', '--', $new_volid]));
+                        } else {
+                            vdisk_free($cfg, $new_volid);
+                        }
+                    };
+                    warn "failed to clean up incomplete BTRFS migration volume '$new_volid' - $@\n"
+                        if $@;
+                }
+                die $err if $err;
+                return $new_volid;
+            }
+        }
+    }
+
     if (!defined($opts->{snapshot})) {
+        my $format = (parse_volname($cfg, $volid))[6];
+        my $btrfs_migration =
+            $scfg->{type} eq 'btrfs'
+            && $tcfg->{type} eq 'btrfs'
+            && ($format eq 'raw' || $format eq 'subvol');
+
+        # A snapshot is required for btrfs send, even when snapshot migration was not requested.
         $opts->{migration_snapshot} =
-            storage_migrate_snapshot($cfg, $storeid, $opts->{with_snapshots});
+            $btrfs_migration || storage_migrate_snapshot($cfg, $storeid, $opts->{with_snapshots});
         $opts->{snapshot} = '__migration__' if $opts->{migration_snapshot};
     }
 
@@ -1043,6 +1150,23 @@ sub storage_migrate {
     );
     die "cannot migrate from storage type '$scfg->{type}' to '$tcfg->{type}'\n" if !@formats;
     my $format = $formats[0];
+
+    if (
+        $format eq 'btrfs'
+        && defined($opts->{snapshot})
+        && ($opts->{with_snapshots} || defined($opts->{source_snapshots}))
+    ) {
+        $source_snapshot_info //= volume_snapshot_info($cfg, $volid);
+        my $source_snapshots = $opts->{source_snapshots} // [sort keys $source_snapshot_info->%*];
+        if ($opts->{migration_snapshot} && !exists($source_snapshot_info->{ $opts->{snapshot} })) {
+            push @$source_snapshots, $opts->{snapshot};
+            $source_snapshots = [sort $source_snapshots->@*];
+        }
+        die "source snapshot '$opts->{snapshot}' is missing from '$volid'\n"
+            if !$source_snapshot_info->{ $opts->{snapshot} }
+            && !$opts->{migration_snapshot};
+        $opts->{source_snapshots} = $source_snapshots;
+    }
 
     my $import_fn = '-'; # let pvesm import read from stdin per default
     my $recv = [];
@@ -2225,8 +2349,11 @@ sub volume_export : prototype($$$$$$$) {
     );
 }
 
-sub volume_import : prototype($$$$$$$$) {
-    my ($cfg, $fh, $volid, $format, $snapshot, $base_snapshot, $with_snapshots, $allow_rename) = @_;
+sub volume_import : prototype($$$$$$$$;$) {
+    my (
+        $cfg, $fh, $volid, $format, $snapshot, $base_snapshot, $with_snapshots, $allow_rename,
+        $source_snapshots,
+    ) = @_;
 
     my ($storeid, $volname) = parse_volume_id($volid, 1);
     die "cannot import into volume '$volid'\n" if !$storeid;
@@ -2242,6 +2369,7 @@ sub volume_import : prototype($$$$$$$$) {
         $base_snapshot,
         $with_snapshots,
         $allow_rename,
+        $source_snapshots,
     ) // $volid;
 }
 
@@ -2293,6 +2421,7 @@ sub volume_imported_message {
 # $format and $volname are requests and might be overruled depending on $opts
 # $opts:
 # - with_snapshots: passed to `pvesm import` and used to select import format
+# - base_snapshot: incremental stream parent snapshot
 # - allow_rename: passed to `pvesm import`
 # - export_formats: used to select common transport format
 # - unix: unix socket path
@@ -2306,8 +2435,9 @@ sub volume_import_start {
     my $volid = "$storeid:$volname";
 
     # find common import/export format, like volume_transfer_formats
-    my @import_formats = PVE::Storage::volume_import_formats($cfg, $volid, $opts->{snapshot}, undef,
-        $with_snapshots);
+    my @import_formats = PVE::Storage::volume_import_formats(
+        $cfg, $volid, $opts->{snapshot}, $opts->{base_snapshot}, $with_snapshots,
+    );
     my @export_formats = PVE::Tools::split_list($opts->{export_formats});
     my %import_hash = map { $_ => 1 } @import_formats;
     my @common = grep { $import_hash{$_} } @export_formats;

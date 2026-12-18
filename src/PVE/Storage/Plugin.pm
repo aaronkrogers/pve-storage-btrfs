@@ -2060,8 +2060,8 @@ sub status {
 
 Query information about snapshots for C<$volname>. The result is a hash reference with snapshot
 names as keys and additional information as values. Different information is required for supporting
-the C<snapshot-as-volume-chain> storage configuration option and for supporting replication (note
-that replication is currently limited to native ZFS plugins).
+the C<snapshot-as-volume-chain> storage configuration option and for supporting replication (which
+is currently available on native ZFS and BTRFS storage).
 
 For C<snapshot-as-volume-chain> support, an entry with key C<current> exists for the current state.
 Required values are:
