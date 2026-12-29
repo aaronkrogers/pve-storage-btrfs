@@ -226,4 +226,27 @@ is_deeply(
     'cleanup deletes target snapshots missing from the source inventory',
 );
 
+my $state_snapshot = "$image_vmid_dir/vm-100-state-pre-upgrade\@__replicate_101-0_1400__";
+$plugin->mock(filesystem_path => sub { return "$images_dir/100/vm-100-state-pre-upgrade/disk.raw" });
+$plugin->mock(
+    run_command => sub {
+        mkdir($state_snapshot) or die "failed to create received snapshot fixture: $!\n";
+    },
+);
+eval {
+    $class->volume_import(
+        { path => $images_dir },
+        'btrfs',
+        $fh,
+        '100/vm-100-state-pre-upgrade.raw',
+        'btrfs',
+        '__replicate_101-0_1400__',
+        undef,
+        0,
+        0,
+        ['__replicate_101-0_1400__'],
+    );
+};
+is($@, '', 'snapshots of VM state volumes are recognized');
+
 done_testing();

@@ -418,7 +418,8 @@ my sub path_is_subvolume : prototype($) {
     return S_ISDIR($mode) && $ino == BTRFS_FIRST_FREE_OBJECTID;
 }
 
-my $BTRFS_SNAPSHOT_REGEX = qr/((?:vm|base|subvol)-\d+-disk-\d+(?:\.subvol)?)(?:\@(\S+))$/;
+# Not limited to 'disk-N' names, VM state volumes ('vm-ID-state-NAME') have snapshots too.
+my $BTRFS_SNAPSHOT_REGEX = qr/((?:vm|base|subvol)-\d+-[^\@\/]+)(?:\@(\S+))$/;
 
 # Calls `$code->($snap_name)` for each snapshot of the BTRFS subvolume.
 my sub foreach_snapshot_of_subvol : prototype($$) {
